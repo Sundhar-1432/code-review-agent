@@ -12,7 +12,7 @@ fallback_models=["gpt-6-luna"]
 # Leave model_weak unset with the shipped fallbacks: Luna would retry Luna, not a distinct model.
 #model_weak="gpt-6-luna" # optional, a weaker model to use for some easier tasks
 # CLI
-git_provider="github"
+git_provider = "azure"
 publish_output=true
 publish_output_progress=true
 
@@ -654,3 +654,4 @@ slack_webhook_url = "" # used by the "slack" channel: a Slack Incoming Webhook U
 telegram_bot_token = "" # used by the "telegram" channel; kept in the fixed api.telegram.org URL path
 telegram_chat_id = "" # used by the "telegram" channel as sendMessage's destination chat
 teams_webhook_url = "" # used by the "teams" channel: Teams Workflows webhook URL. Must be an absolute https:// URL
+
