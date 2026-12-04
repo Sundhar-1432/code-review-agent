@@ -5,6 +5,7 @@ import re
 import threading
 from dataclasses import replace
 from functools import partial
+from pr_agent.algo.semgrep_analyzer import analyze_diff_files
 
 from pydantic import ValidationError
 
@@ -916,6 +917,46 @@ class PRReviewer:
             # PyGithub fetches diff files synchronously; keep large fetches off the webhook event loop.
             diff_files = await asyncio.to_thread(self.git_provider.get_diff_files)
             has_unreadable_files = any(getattr(f, "content_fetch_failed", False) for f in (diff_files or ()))
+
+            semgrep_report = await asyncio.to_thread(
+                analyze_diff_files,
+                diff_files or []
+            )
+
+            self.vars["semgrep_findings"] = semgrep_report
+            
+            # semgrep result --starting
+            findings = semgrep_report.get("findings", [])
+            get_logger().info(
+                f"Semgrep success: {semgrep_report.get('success')}"
+            )
+            get_logger().info(
+                f"Files scanned: {semgrep_report.get('files_scanned')}"
+            )
+            get_logger().info(
+                f"Total findings: {semgrep_report.get('finding_count')}"
+            )
+
+            for finding in findings:
+                get_logger().info(
+                    f"SEMGREP FINDING: "
+                    f"Rule={finding.get('rule_id')} | "
+                    f"File={finding.get('file_path')} | "
+                    f"Line={finding.get('start_line')} | "
+                    f"Severity={finding.get('severity')} | "
+                    f"Message={finding.get('message')}"
+                )
+
+
+            get_logger().info(
+            "Semgrep scan completed",
+            success=semgrep_report.get("success"),
+            files_scanned=semgrep_report.get("files_scanned"),
+            finding_count=semgrep_report.get("finding_count"),
+            duration=semgrep_report.get("duration"),
+            )
+            # semgrep result --ending
+
             # Since #4861 every provider caches a completed empty diff, so an unconfirmed
             # one — an empty result whose provider left the cache unset — is only possible
             # for a provider that does not follow the contract yet.

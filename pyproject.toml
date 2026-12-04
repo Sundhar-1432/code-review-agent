@@ -78,6 +78,7 @@ dependencies = [
   # pr_agent/algo/deterministic_risk.py matches host-supplied extra_risky_shapes with a per-search
   # timeout, which re lacks; already resolved transitively via tiktoken, pinned to the tested version.
   "regex==2026.11.7",
+  "semgrep>=1.188.0",
 ]
 
 [project.urls]
