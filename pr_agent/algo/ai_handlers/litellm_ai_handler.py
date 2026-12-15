@@ -10,6 +10,7 @@ import re
 import shutil  # noqa: F401  (module attribute asserted by tests)
 import stat
 import threading
+import time
 import uuid
 from functools import partial
 from urllib.parse import urlparse
@@ -3912,30 +3913,41 @@ class LiteLLMAIHandler(BaseAiHandler):
         """
         model = kwargs["model"]
         custom_llm_provider = str(kwargs.get("custom_llm_provider") or "").strip().lower()
+        effective_provider = custom_llm_provider or (self._resolve_request_provider(model) or "").strip().lower()
         # Double the prefix so LiteLLM strips its provider prefix but preserves
         # OpenRouter's native router ID; leave other explicit providers unchanged.
         kwargs["model"] = normalize_litellm_model(model, custom_llm_provider)
-        force_streaming = self._force_streaming_for_request(custom_llm_provider, kwargs.get("api_base"))
+        force_streaming = self._force_streaming_for_request(effective_provider, kwargs.get("api_base"))
 
-        # Some OpenAI-compatible endpoints can return an empty-string
-        # finish_reason on non-streaming responses, which LiteLLM rejects during
-        # response normalization. Streaming avoids that conversion path.
-        if self._requires_streaming(model) or force_streaming:
+        # Some OpenAI-compatible endpoints (and CPU-bound local runners like Ollama)
+        # can hit non-streaming read timeouts during long completions. Streaming
+        # delivers tokens incrementally and avoids full-generation read timeouts.
+        use_streaming = self._requires_streaming(model) or force_streaming
+        get_logger().info(
+            f"[LLM] Request sent: provider={effective_provider or 'auto'}, model={model}, "
+            f"stream={use_streaming}, timeout={kwargs.get('timeout')}"
+        )
+        if use_streaming:
             kwargs["stream"] = True
             kwargs["stream_options"] = {"include_usage": True}
             if force_streaming and not self._requires_streaming(model):
                 get_logger().info(
                     f"Using streaming mode for model {model} "
-                    "due to OpenAI-compatible endpoint compatibility"
+                    "due to endpoint streaming configuration"
                 )
             else:
                 get_logger().info(f"Using streaming mode for model {model}")
+            req_start = time.monotonic()
             response = await self._acompletion(**kwargs)
             if _stream_cleanup is None:
-                return await _handle_streaming_response(response, model=model)
-            return await _handle_streaming_response(response, model=model, stream_cleanup=_stream_cleanup)
+                return await _handle_streaming_response(response, model=model, request_start=req_start)
+            return await _handle_streaming_response(
+                response, model=model, stream_cleanup=_stream_cleanup, request_start=req_start
+            )
         else:
+            req_start = time.monotonic()
             response = await self._acompletion(**kwargs)
+            elapsed = time.monotonic() - req_start
             if response is None or len(response["choices"]) == 0:
                 raise openai.APIError(
                     f"No choices in model response from {model}",
@@ -3944,6 +3956,11 @@ class LiteLLMAIHandler(BaseAiHandler):
                 )
             content = response["choices"][0]['message']['content']
             finish_reason = response["choices"][0]["finish_reason"]
+            get_logger().info(f"[LLM] First response received: elapsed={elapsed:.2f}s, model={model}")
+            get_logger().info(
+                f"[LLM] Response generation completed: elapsed={elapsed:.2f}s, "
+                f"finish_reason={finish_reason}, chars={len(content or '')}"
+            )
             if not content or (isinstance(content, str) and content.isspace()):
                 get_logger().warning(
                     f"Empty content in model response, finish_reason: {finish_reason}")

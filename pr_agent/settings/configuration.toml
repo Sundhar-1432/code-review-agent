@@ -61,7 +61,7 @@ custom_model_max_tokens=-1 # Override unknown models or Sol-tier GPT-6 on non-na
 # and native OpenAI/Azure Sol-tier GPT-6. OpenRouter Astra uses it only without a routing suffix or with :nitro/:floor.
 # Use max_tokens for other routes, including azure_text and text-completion-openai.
 # Choose a limit supported by the selected model.
-max_output_tokens = 1024 # 0 = unset (the provider's own default applies)
+max_output_tokens = 0 # 0 = unset (the provider's own default applies)
 model_token_count_estimate_factor=0.3 # factor to increase the token count estimate, in order to reduce likelihood of model failure due to too many tokens - applicable only when requesting an accurate estimate.
 image_input_token_allowance=4096 # reserve tokens per image when provider counting omits or underestimates image cost
 # patch extension logic
@@ -501,8 +501,8 @@ custom_llm_provider = ""
 # Force streaming when the request matches this provider AND its api_base contains one of the
 # substrings below. Some OpenAI-compatible endpoints return a response that LiteLLM cannot
 # normalize in non-streaming mode. Both must be set for the workaround to apply.
-force_streaming_custom_llm_provider = ""
-force_streaming_api_base_substrings = []
+force_streaming_custom_llm_provider = "ollama"
+force_streaming_api_base_substrings = ["localhost:11434", "127.0.0.1:11434"]
 callback_timeout_seconds = 30 # max seconds to wait for pending litellm callbacks to flush before exiting
 # Application inference profile ARN for classic `bedrock/` calls through the `bedrock-runtime` APIs.
 # Not used by `bedrock_mantle/`, which uses Projects for cost allocation.
@@ -654,4 +654,17 @@ slack_webhook_url = "" # used by the "slack" channel: a Slack Incoming Webhook U
 telegram_bot_token = "" # used by the "telegram" channel; kept in the fixed api.telegram.org URL path
 telegram_chat_id = "" # used by the "telegram" channel as sendMessage's destination chat
 teams_webhook_url = "" # used by the "teams" channel: Teams Workflows webhook URL. Must be an absolute https:// URL
+
+[sonar]
+enabled = true # enable SonarQube static analysis integration during /review
+host_url = "" # SonarQube server base URL (overridden by SONAR_HOST_URL env var, e.g. http://localhost:9000)
+token = "" # SonarQube authentication token (prefer SONAR_TOKEN env var or .secrets.toml)
+project_key = "" # optional SonarQube project key override (defaults to SONAR_PROJECT_KEY or derived repo key)
+scanner_path = "" # optional path to sonar-scanner executable (defaults to SONAR_SCANNER_PATH or PATH lookup)
+timeout = 600 # maximum seconds for SonarScanner execution and Compute Engine task completion
+poll_interval = 2.0 # seconds between Compute Engine task status polls
+graceful_degradation = true # continue /review with Semgrep findings when SonarQube analysis fails
+max_findings_for_llm = 12 # maximum combined static-analysis findings passed into the LLM prompt
+compare_target_branch = true # filter and classify findings against PR diff lines and target baseline when native PR analysis is unsupported
+
 

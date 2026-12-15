@@ -3,9 +3,9 @@ import copy
 import datetime
 import re
 import threading
+import time
 from dataclasses import replace
 from functools import partial
-from pr_agent.algo.semgrep_analyzer import analyze_diff_files
 
 from pydantic import ValidationError
 
@@ -99,8 +99,22 @@ from pr_agent.algo.run_output import (
     show_custom_comment_footer,
     show_relevant_configurations,
 )
+from pr_agent.algo.semgrep_analyzer import analyze_diff_files
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.algo.skills_loader import get_skills_context
+from pr_agent.algo.sonar_analyzer import (
+    SonarAnalyzerError,
+    checkout_pr_repository,
+    derive_project_key_from_provider,
+    format_sonar_terminal_report,
+    load_sonar_config,
+    run_sonar_analysis,
+)
+from pr_agent.algo.static_analysis import (
+    combine_static_analysis_findings,
+    filter_sonar_findings_for_pr,
+    format_static_analysis_context,
+)
 from pr_agent.algo.structural_reach import build_structural_reach
 from pr_agent.algo.suggestion_checks import (
     dedent_code_for_file,
@@ -465,6 +479,10 @@ class PRReviewer:
             "related_tickets_omitted": 0,
             'duplicate_prompt_examples': get_settings().config.get('duplicate_prompt_examples', False),
             "date": datetime.datetime.now().strftime('%Y-%m-%d'),
+            "semgrep_findings": {},
+            "sonar_findings": {},
+            "combined_static_analysis_findings": {},
+            "static_analysis_context": "",
         }
 
     @staticmethod
@@ -834,6 +852,132 @@ class PRReviewer:
         except Exception as e:
             get_logger().exception(f"Failed to record the commits reviewed by per commit review, error: {e}")
 
+    def _run_sonar_sync(self, diff_files: list) -> dict:
+        """Execute SonarQube checkout, scan, polling, and PR-relevance filtering."""
+        settings = get_settings()
+        sonar_settings = settings.get("sonar") or {}
+        if not _as_bool(sonar_settings.get("enabled", True)):
+            get_logger().info("SonarQube analysis disabled via configuration")
+            return {
+                "success": False,
+                "skipped": True,
+                "error": None,
+                "findings": [],
+                "relevant_findings": [],
+                "preexisting_findings": [],
+                "preexisting_count": 0,
+            }
+
+        graceful = _as_bool(sonar_settings.get("graceful_degradation", True))
+        try:
+            default_key = derive_project_key_from_provider(self.git_provider)
+            cfg = load_sonar_config(default_project_key=default_key)
+            with checkout_pr_repository(self.git_provider, timeout=cfg.timeout) as checkout:
+                report = run_sonar_analysis(
+                    checkout["repo_path"],
+                    config=cfg,
+                    branch_name=checkout.get("source_branch") or None,
+                    base_branch=checkout.get("target_branch") or None,
+                    pull_request_id=checkout.get("pr_id") or None,
+                )
+            filtered = filter_sonar_findings_for_pr(report.get("findings", []), diff_files)
+            report["relevant_findings"] = filtered["relevant_findings"]
+            report["preexisting_findings"] = filtered["preexisting_findings"]
+            report["relevant_count"] = len(filtered["relevant_findings"])
+            report["preexisting_count"] = len(filtered["preexisting_findings"])
+            for finding in report["relevant_findings"]:
+                get_logger().info(
+                    f"SONARQUBE FINDING: "
+                    f"Rule={finding.get('rule_id')} | "
+                    f"File={finding.get('file_path')} | "
+                    f"Line={finding.get('line')} | "
+                    f"Severity={finding.get('severity')} | "
+                    f"Type={finding.get('type')} | "
+                    f"Message={finding.get('message')}"
+                )
+            print(format_sonar_terminal_report(report), flush=True)
+            return report
+        except SonarAnalyzerError as exc:
+            get_logger().error(f"SonarQube analysis failed: {exc}")
+            if not graceful:
+                raise
+            return {
+                "success": False,
+                "error": str(exc),
+                "findings": [],
+                "relevant_findings": [],
+                "preexisting_findings": [],
+                "preexisting_count": 0,
+            }
+        except Exception as exc:
+            get_logger().exception(f"Unexpected SonarQube analysis failure: {exc}")
+            if not graceful:
+                raise
+            return {
+                "success": False,
+                "error": str(exc),
+                "findings": [],
+                "relevant_findings": [],
+                "preexisting_findings": [],
+                "preexisting_count": 0,
+            }
+
+    async def _run_static_analysis(self, diff_files: list) -> None:
+        """Run Semgrep and SonarQube, normalize/deduplicate findings, and populate review vars."""
+        get_logger().info("Semgrep analysis started")
+        semgrep_report = await asyncio.to_thread(analyze_diff_files, diff_files or [])
+        self.vars["semgrep_findings"] = semgrep_report
+
+        # semgrep result --starting
+        findings = semgrep_report.get("findings", [])
+        get_logger().info(f"Semgrep success: {semgrep_report.get('success')}")
+        get_logger().info(f"Files scanned: {semgrep_report.get('files_scanned')}")
+        get_logger().info(f"Total findings: {semgrep_report.get('finding_count')}")
+
+        for finding in findings:
+            get_logger().info(
+                f"SEMGREP FINDING: "
+                f"Rule={finding.get('rule_id')} | "
+                f"File={finding.get('file_path')} | "
+                f"Line={finding.get('start_line')} | "
+                f"Severity={finding.get('severity')} | "
+                f"Message={finding.get('message')}"
+            )
+
+        get_logger().info(
+            "Semgrep analysis completed",
+            success=semgrep_report.get("success"),
+            files_scanned=semgrep_report.get("files_scanned"),
+            finding_count=semgrep_report.get("finding_count"),
+            duration=semgrep_report.get("duration_seconds"),
+        )
+        get_logger().info(f"Semgrep findings: {semgrep_report.get('finding_count', len(findings))}")
+        # semgrep result --ending
+
+        sonar_report = await asyncio.to_thread(self._run_sonar_sync, diff_files or [])
+        self.vars["sonar_findings"] = sonar_report
+
+        raw_max_llm = (get_settings().get("sonar") or {}).get("max_findings_for_llm", 12)
+        try:
+            max_findings = max(1, int(raw_max_llm))
+        except (TypeError, ValueError):
+            max_findings = 12
+
+        combined = combine_static_analysis_findings(
+            semgrep_report,
+            sonar_report,
+            max_findings=max_findings,
+        )
+        self.vars["combined_static_analysis_findings"] = combined
+        self.vars["static_analysis_context"] = format_static_analysis_context(combined, max_chars=2400)
+        get_logger().info(
+            "Combined findings prepared",
+            total_unique=combined.get("total_unique_findings"),
+            semgrep_count=combined.get("semgrep_count"),
+            sonar_relevant_count=combined.get("sonar_relevant_count"),
+            sonar_preexisting_count=combined.get("sonar_preexisting_count"),
+        )
+
     async def _run_review(self) -> None:
         init_run_details()
         self.partial_files_list = []
@@ -888,6 +1032,7 @@ class PRReviewer:
             #     return None
 
             get_logger().info(f'Reviewing PR: {self.pr_url} ...')
+            get_logger().info("PR information fetched", pr_url=self.pr_url)
             relevant_configs = {'pr_reviewer': dict(get_settings().pr_reviewer),
                                 'config': dict(get_settings().config)}
             get_logger().debug("Relevant configs", artifacts=relevant_configs)
@@ -918,44 +1063,7 @@ class PRReviewer:
             diff_files = await asyncio.to_thread(self.git_provider.get_diff_files)
             has_unreadable_files = any(getattr(f, "content_fetch_failed", False) for f in (diff_files or ()))
 
-            semgrep_report = await asyncio.to_thread(
-                analyze_diff_files,
-                diff_files or []
-            )
-
-            self.vars["semgrep_findings"] = semgrep_report
-            
-            # semgrep result --starting
-            findings = semgrep_report.get("findings", [])
-            get_logger().info(
-                f"Semgrep success: {semgrep_report.get('success')}"
-            )
-            get_logger().info(
-                f"Files scanned: {semgrep_report.get('files_scanned')}"
-            )
-            get_logger().info(
-                f"Total findings: {semgrep_report.get('finding_count')}"
-            )
-
-            for finding in findings:
-                get_logger().info(
-                    f"SEMGREP FINDING: "
-                    f"Rule={finding.get('rule_id')} | "
-                    f"File={finding.get('file_path')} | "
-                    f"Line={finding.get('start_line')} | "
-                    f"Severity={finding.get('severity')} | "
-                    f"Message={finding.get('message')}"
-                )
-
-
-            get_logger().info(
-            "Semgrep scan completed",
-            success=semgrep_report.get("success"),
-            files_scanned=semgrep_report.get("files_scanned"),
-            finding_count=semgrep_report.get("finding_count"),
-            duration=semgrep_report.get("duration"),
-            )
-            # semgrep result --ending
+            await self._run_static_analysis(diff_files or [])
 
             # Since #4861 every provider caches a completed empty diff, so an unconfirmed
             # one — an empty result whose provider left the cache unset — is only possible
@@ -966,6 +1074,7 @@ class PRReviewer:
             # Do not retain uncached providers' prefetched contents during prediction.
             del diff_files
             self._raw_prompt_vars = copy.deepcopy(self.vars)
+            get_logger().info("LLM review started", model=get_settings().config.get("model"))
             try:
                 await retry_with_fallback_models(self._prepare_prediction, model_type=ModelType.REGULAR,
                                                  git_provider=self.git_provider)
@@ -977,7 +1086,12 @@ class PRReviewer:
             if not self.prediction:
                 return None
 
+            prep_review_start = time.monotonic()
             pr_review = await self._run_prepare_pr_review()
+            get_logger().info(
+                f"[LLM] Review result prepared: elapsed={time.monotonic() - prep_review_start:.2f}s, "
+                f"chars={len(pr_review or '')}"
+            )
             get_logger().debug("PR output", artifact=pr_review)
 
             # Deliver the review to the external sinks before anything else, so a sink
@@ -1021,6 +1135,12 @@ class PRReviewer:
             # publish the review
             # Providers that support it (GitLab) can post the review's final comment as a resolvable thread.
             # This intent applies to the review only - never to status comments or the output of other commands.
+            publish_start = time.monotonic()
+            get_logger().info(
+                f"[AZURE] Publishing review: pr={self.pr_url}, "
+                f"persistent={bool(get_settings().pr_reviewer.persistent_comment)}, "
+                f"chars={len(pr_review)}"
+            )
             review_thread_kwargs = {"as_thread": True} if self.git_provider.should_publish_review_as_thread() else {}
             state_block_reason = getattr(self, "_review_state_block_reason", None)
             if state_blocked and (
@@ -1138,6 +1258,17 @@ class PRReviewer:
                 or has_unreadable_files
             )
             self._review_done = not review_failed
+            if self._review_done:
+                get_logger().info(
+                    f"[AZURE] Review published successfully: elapsed={time.monotonic() - publish_start:.2f}s, "
+                    f"pr={self.pr_url}"
+                )
+                get_logger().info("Review completed", pr_url=self.pr_url)
+            else:
+                get_logger().error(
+                    f"[AZURE] Review publication failed: elapsed={time.monotonic() - publish_start:.2f}s, "
+                    f"pr={self.pr_url}"
+                )
         except Exception as e:
             review_error = e
             review_failed = True
@@ -1674,7 +1805,20 @@ class PRReviewer:
         if self.patches_diff:
             get_logger().debug("PR diff", diff=self.patches_diff)
             prediction = await self._get_prediction(model)
-            self._load_valid_review_yaml(prediction)
+            parse_start = time.monotonic()
+            try:
+                parsed_data = self._load_valid_review_yaml(prediction)
+            except Exception as parse_err:
+                get_logger().error(
+                    f"[LLM] Response parsing failed: elapsed={time.monotonic() - parse_start:.2f}s, "
+                    f"error={parse_err}"
+                )
+                raise
+            issue_count = len((parsed_data.get("review") or {}).get("key_issues_to_review") or [])
+            get_logger().info(
+                f"[LLM] Response parsing completed: elapsed={time.monotonic() - parse_start:.2f}s, "
+                f"issues={issue_count}"
+            )
             self.prediction = prediction
         elif not self.partial_files_list and not set(self.remaining_files_list).difference(deleted_files):
             # Filtered files and deletion-only notices provide no source to review.
@@ -1991,6 +2135,15 @@ class PRReviewer:
         Returns:
             A string representing the AI prediction for the pull request review.
         """
+        provider_name = (
+            str(get_settings().get("litellm.custom_llm_provider") or "").strip()
+            or (model.split("/", 1)[0] if "/" in model else "default")
+        )
+        get_logger().info(f"[LLM] Provider: {provider_name}")
+        get_logger().info(f"[LLM] Model: {model}")
+        get_logger().info(f"[LLM] Prompt preparation started: model={model}")
+        prep_start = time.monotonic()
+
         variables = copy.deepcopy(self.vars)
         patches_diff = self.patches_diff if patches_diff is None else patches_diff
         budget = self._review_attempt_budget(model)
@@ -2008,6 +2161,12 @@ class PRReviewer:
                 f"The complete packed review diff does not fit the token limit for {model}"
             )
 
+        input_tokens = budget.count_tokens(fitted.system_prompt) + budget.count_tokens(fitted.user_prompt)
+        get_logger().info(
+            f"[LLM] Prompt preparation completed: elapsed={time.monotonic() - prep_start:.2f}s"
+        )
+        get_logger().info(f"[LLM] Input token count: {input_tokens}")
+
         response, finish_reason = await self.ai_handler.chat_completion(
             model=model,
             temperature=get_settings().config.temperature,
@@ -2015,6 +2174,7 @@ class PRReviewer:
             user=fitted.user_prompt,
         )
         if finish_reason == "length":
+            get_logger().warning(f"[LLM] Response truncated by token limit: model={model}")
             raise FallbackEligibleError(f"Review response was truncated by {model}")
 
         return response

@@ -1583,6 +1583,53 @@ def try_fix_yaml(response_text: str,
         except Exception:
             pass
 
+    # tenth fallback - repair single-line scalar strings containing unquoted ': '
+    # (e.g. `security_concerns: SQL injection: ...` or `issue_content: Foo: bar`)
+    # without altering container keys such as `key_issues_to_review:`.
+    scalar_colon_keys = {
+        "security_concerns",
+        "issue_header",
+        "issue_content",
+        "relevant_file",
+        "relevant_line",
+        "relevant line",
+        "relevant file",
+        "suggestion content",
+        "suggestion_summary",
+        "why",
+        "what",
+        "where",
+        "trigger",
+        "detected_by",
+        "fact",
+        "evidence",
+    }
+    scalar_fixed_lines = []
+    scalar_changed = False
+    for raw_line in response_text_lines:
+        stripped_line = raw_line.lstrip(" \t")
+        indent = raw_line[: len(raw_line) - len(stripped_line)]
+        if ": " in stripped_line and not stripped_line.startswith("- "):
+            key_part, val_part = stripped_line.split(": ", 1)
+            if (
+                key_part in scalar_colon_keys
+                and val_part
+                and not val_part.startswith(("|", ">", "'", '"', "[", "{"))
+                and ": " in val_part
+            ):
+                scalar_fixed_lines.append(f"{indent}{key_part}: |\n{indent}  {val_part}")
+                scalar_changed = True
+                continue
+        scalar_fixed_lines.append(raw_line)
+    if scalar_changed:
+        try:
+            data = _parse_yaml("\n".join(scalar_fixed_lines))
+            if data is not None:
+                get_logger().info("Successfully parsed AI prediction after converting inline scalar colons")
+                return data
+        except Exception:
+            pass
+
     # # sixth fallback - try to remove last lines
     # for i in range(1, len(response_text_lines)):
     #     response_text_lines_tmp = '\n'.join(response_text_lines[:-i])

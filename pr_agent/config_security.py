@@ -76,6 +76,16 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     "ollama": frozenset({"api_base"}),
     "openai": frozenset({"api_base", "api_type", "api_version"}),
     "openrouter": frozenset({"api_base"}),
+    "sonar": frozenset({
+        "enabled",
+        "host_url",
+        "token",
+        "scanner_path",
+        "timeout",
+        "poll_interval",
+        "graceful_degradation",
+        "compare_target_branch",
+    }),
     # The CLI sets these for --diff-file and --stdin. Any plain_diff.content switches the command to the
     # plain-diff provider, which writes its output to output_path and json_output_path on the host.
     "plain_diff": frozenset({"content", "json_output_path", "output_path"}),
@@ -241,6 +251,7 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
     }),
     "pr_similar_issue": frozenset({"force_update_dataset", "max_issues_to_scan"}),
     "pr_update_changelog": frozenset({"push_changelog_changes", "changelog_path"}),
+    "sonar": frozenset({"enabled", "host_url", "token", "scanner_path", "timeout", "poll_interval"}),
 }
 
 # Keys a per-directory `.pr_agent.toml` can never override, even when their section is

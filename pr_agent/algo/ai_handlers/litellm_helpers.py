@@ -127,7 +127,7 @@ async def _close_stream(response):
                 _warn_stream_cleanup("Unable to restore stream correlation context")
 
 
-async def _handle_streaming_response(response, model=None, stream_cleanup=None):
+async def _handle_streaming_response(response, model=None, stream_cleanup=None, request_start: float | None = None):
     """
     Handle streaming response from acompletion and collect the full response.
 
@@ -137,6 +137,10 @@ async def _handle_streaming_response(response, model=None, stream_cleanup=None):
     Returns:
         tuple: (full_response_content, finish_reason, completed_response)
     """
+    import time
+
+    request_start = request_start if request_start is not None else time.monotonic()
+    first_token_logged = False
     full_response = ""
     finish_reason = None
     finalized_usage = None
@@ -151,6 +155,12 @@ async def _handle_streaming_response(response, model=None, stream_cleanup=None):
                 delta = choice.delta
                 content = getattr(delta, 'content', None)
                 if content:
+                    if not first_token_logged:
+                        first_token_logged = True
+                        get_logger().info(
+                            f"[LLM] First response received: ttft={time.monotonic() - request_start:.2f}s, "
+                            f"model={model}"
+                        )
                     full_response += content
                 if choice.finish_reason:
                     finish_reason = choice.finish_reason
@@ -162,6 +172,12 @@ async def _handle_streaming_response(response, model=None, stream_cleanup=None):
             await _close_stream(response)
         else:
             stream_cleanup.append(response)
+
+    elapsed = time.monotonic() - request_start
+    get_logger().info(
+        f"[LLM] Response generation completed: elapsed={elapsed:.2f}s, "
+        f"finish_reason={finish_reason}, chars={len(full_response)}"
+    )
 
     empty_content = not full_response or full_response.isspace()
     if empty_content and finish_reason is None:

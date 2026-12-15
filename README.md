@@ -213,6 +213,18 @@ pr-agent --issue_url <ISSUE_URL> similar_issue
 
 See the [Commands docs](https://docs.pr-agent.ai/commands/#usage-examples) for the full list of commands with example commands, and each command's page for screenshots and options.
 
+#### Local SonarQube + Semgrep + Ollama Review Setup
+
+1. Start your local SonarQube server (`http://localhost:9000`) and ensure SonarScanner CLI is installed.
+2. Copy `.env.example` to `.env` and set `SONAR_HOST_URL`, `SONAR_TOKEN`, `SONAR_PROJECT_KEY`, and `SONAR_SCANNER_PATH`.
+3. Run the integrated review against an Azure DevOps PR:
+
+```powershell
+uv run pr-agent --pr_url "https://dev.azure.com/<org>/<project>/_git/<repo>/pullrequest/<id>" review
+```
+
+See [docs/sonarqube-integration.md](docs/sonarqube-integration.md) for full setup, architecture, and troubleshooting details.
+
 <hr>
 
 ## How It Works
